@@ -32,12 +32,27 @@ const PRESETS = [
   { name: "Vivid", p: { mono: false, tone: null, vibrance: 26, contrast: 10 } },
 ];
 
+// Applying a look first takes the previous look back off, so looks never stack
+// and "None" returns to the settings from before. `look` remembers what was
+// applied and what it replaced; a slider moved since then is the user's own
+// value and is left alone. Reset, AI develop and batch replace the whole entry,
+// which clears the record with it.
+function applyLook(current, p) {
+  const { look: prev, ...next } = { ...DEFAULTS, ...current };
+  if (prev) {
+    for (const k of Object.keys(prev.applied)) if (next[k] === prev.applied[k]) next[k] = prev.replaced[k];
+  }
+  const replaced = {};
+  for (const k of Object.keys(p)) replaced[k] = next[k];
+  return { ...next, ...p, look: { applied: p, replaced } };
+}
+
 /* ---------- Standalone (self-hosted) mode ----------
    When built as a PWA (esbuild --define:__STANDALONE__=true) the app calls
    Anthropic directly from the browser using a key the user pastes into
    Settings. The key lives ONLY in this browser's localStorage — it is never
    in the source, the repo, or the hosted files. Inside a Claude artifact
-   (STANDALONE false) none of this applies; the platform handles the call. */
+   (STANDALONE false) none of this applies; see the claude.ai layer below. */
 const STANDALONE = typeof __STANDALONE__ !== "undefined";
 const KEY_STORE = "latent.apiKey";
 const MODEL_STORE = "latent.model";
@@ -46,6 +61,45 @@ const readStore = (k) => { try { return localStorage.getItem(k) || ""; } catch {
 const writeStore = (k, v) => {
   try { if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); return true; }
   catch { return false; }
+};
+
+/* ---------- claude.ai layer (artifact mode) ----------
+   Inside a Claude artifact there is no key and no direct download. The page
+   asks the platform for two declared capabilities instead: `sample` (AI) and
+   `downloads` (saving files). window.claude can arrive after the page does, so
+   wait up to 10 s for it; each capability is requested once and remembered. */
+const capabilities = {};
+const getCapability = (name) => {
+  if (!capabilities[name]) {
+    capabilities[name] = (async () => {
+      try {
+        for (let i = 0; i < 100 && !(window.claude && window.claude.use); i++)
+          await new Promise((r) => setTimeout(r, 100));
+        return window.claude && window.claude.use ? await window.claude.use(name) : null;
+      } catch { return null; }
+    })();
+  }
+  return capabilities[name];
+};
+
+const b64ToBlob = (b64, type) => {
+  const bin = atob(b64);
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return new Blob([u8], { type });
+};
+
+// Returns false if the user declined the save, true once it is saved
+const platformSave = async (filename, data) => {
+  const downloads = await getCapability("downloads");
+  if (!downloads) throw new Error("saving isn't available in this view — right-click or press-and-hold the preview instead");
+  try {
+    await downloads.save({ filename, data });
+  } catch (e) {
+    if (e && e.code === "declined") return false;
+    throw new Error((e && e.message) || "save failed");
+  }
+  return true;
 };
 
 const RAW_EXT = ["cr2", "cr3", "nef", "arw", "dng", "raf", "orf", "rw2"];
@@ -408,6 +462,36 @@ const SLIDERS = {
   detail: [["sharpen", "Sharpen", 0, 100, 1]],
 };
 
+// Must stay at module level: defined inside Latent it would be a new component
+// type on every render, so React would replace the <input> mid-drag.
+function Slider({ k, label, min, max, step, value, onChange }) {
+  return (
+    <div className="sl">
+      <div className="slrow">
+        <span className="sllabel" onDoubleClick={() => onChange(k, DEFAULTS[k])}>{label}</span>
+        <span className="slval">{k === "exposure" ? Number(value).toFixed(2) : Math.round(value)}</span>
+      </div>
+      <input type="range" min={min} max={max} step={step} value={value}
+        onChange={(e) => onChange(k, parseFloat(e.target.value))} />
+    </div>
+  );
+}
+
+// A plain download link when self-hosted; inside an artifact links can't
+// download, so the platform does the saving.
+function SaveButton({ url, blob, name, meta, wide, onError }) {
+  const cls = "btn amber dl" + (wide ? " wide" : "");
+  const body = <>↓ Save {name}<span className="dlmeta">{meta}</span></>;
+  return STANDALONE
+    ? <a className={cls} href={url} download={name}>{body}</a>
+    : (
+      <button className={cls}
+        onClick={() => platformSave(name, blob).catch((e) => onError("Save failed — " + e.message))}>
+        {body}
+      </button>
+    );
+}
+
 export default function App() {
   return (
     <Boundary>
@@ -459,7 +543,7 @@ function Latent() {
   const [fmt, setFmt] = useState("image/jpeg");
   const [quality, setQuality] = useState(90);
   const [expSize, setExpSize] = useState("full");
-  const [exportOut, setExportOut] = useState(null); // {url, name, dims, kb}
+  const [exportOut, setExportOut] = useState(null); // {url, blob, name, dims, kb}
   const [err, setErr] = useState("");
   const [cropMode, setCropMode] = useState(false);
   const [crops, setCrops] = useState({});
@@ -473,7 +557,7 @@ function Latent() {
   const [batchDest, setBatchDest] = useState("");           // human-readable destination
   const [batchQ, setBatchQ] = useState(92);                 // high-quality JPEG default
   const [batchCropOn, setBatchCropOn] = useState(true);
-  const [zipOut, setZipOut] = useState(null);               // {url,size,count}
+  const [zipOut, setZipOut] = useState(null);               // {url,blob,size,count}
   const [showSettings, setShowSettings] = useState(false);
   const [keyInput, setKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
@@ -815,23 +899,20 @@ function Latent() {
     throw new Error("reply contained no JSON");
   };
 
-  // Shared request builder: artifact mode relies on the platform; standalone
-  // mode sends the user's own key straight to Anthropic from the browser.
+  // Standalone mode only: sends the user's own key straight to Anthropic from
+  // the browser. Artifact mode goes through askPlatform instead.
   const apiRequest = (body) => {
     const headers = { "Content-Type": "application/json" };
-    let model = "claude-sonnet-4-6";
-    if (STANDALONE) {
-      const key = readStore(KEY_STORE);
-      if (!key) {
-        const e = new Error("no API key set — open Settings (⚙) and paste your Anthropic key");
-        e.noRetry = true;
-        throw e;
-      }
-      headers["x-api-key"] = key;
-      headers["anthropic-version"] = "2023-06-01";
-      headers["anthropic-dangerous-direct-browser-access"] = "true";
-      model = readStore(MODEL_STORE) || DEFAULT_MODEL;
+    const key = readStore(KEY_STORE);
+    if (!key) {
+      const e = new Error("no API key set — open Settings (⚙) and paste your Anthropic key");
+      e.noRetry = true;
+      throw e;
     }
+    headers["x-api-key"] = key;
+    headers["anthropic-version"] = "2023-06-01";
+    headers["anthropic-dangerous-direct-browser-access"] = "true";
+    const model = readStore(MODEL_STORE) || DEFAULT_MODEL;
     return fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers,
@@ -839,26 +920,51 @@ function Latent() {
     });
   };
 
+  const askApi = async (b64, text) => {
+    const response = await apiRequest({
+      messages: [{
+        role: "user",
+        content: [
+          { type: "image", source: { type: "base64", media_type: "image/jpeg", data: b64 } },
+          { type: "text", text },
+        ],
+      }],
+    });
+    const data = await response.json();
+    if (data.error) {
+      const e = new Error(data.error.message || data.error.type || "API error");
+      // bad/revoked key or no access — retrying can't help
+      if (response.status === 401 || response.status === 403 ||
+          data.error.type === "authentication_error" || data.error.type === "permission_error") e.noRetry = true;
+      throw e;
+    }
+    return (data.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+  };
+
+  // Artifact mode: the viewer's own Claude access, no key involved
+  const askPlatform = async (b64, text) => {
+    const fail = (message) => { const e = new Error(message); e.noRetry = true; return e; };
+    const sample = await getCapability("sample");
+    if (!sample) throw fail("AI isn't available in this view");
+    const limits = sample.limits ? await sample.limits().catch(() => null) : null;
+    if (limits && !limits.images) throw fail("image input isn't available to AI in this view");
+    try {
+      const reply = await sample(text + "\n\nAnswer with the JSON object only.", {
+        images: [b64ToBlob(b64, "image/jpeg")],
+        modelTier: "default",
+      });
+      return (reply && reply.text) || "";
+    } catch (err) {
+      const e = new Error((err && err.message) || "AI request failed");
+      if (err && (err.code === "not_granted" || err.code === "unavailable")) e.noRetry = true;
+      if (err && err.code === "rate_limited") await new Promise((r) => setTimeout(r, 4000));
+      throw e;
+    }
+  };
+
   const callClaude = async (b64, text, attempt = 0) => {
     try {
-      const response = await apiRequest({
-        messages: [{
-          role: "user",
-          content: [
-            { type: "image", source: { type: "base64", media_type: "image/jpeg", data: b64 } },
-            { type: "text", text },
-          ],
-        }],
-      });
-      const data = await response.json();
-      if (data.error) {
-        const e = new Error(data.error.message || data.error.type || "API error");
-        // bad/revoked key or no access — retrying can't help
-        if (response.status === 401 || response.status === 403 ||
-            data.error.type === "authentication_error" || data.error.type === "permission_error") e.noRetry = true;
-        throw e;
-      }
-      const out = (data.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+      const out = await (STANDALONE ? askApi : askPlatform)(b64, text);
       if (!out.trim()) throw new Error("empty reply from the model");
       return extractJson(out);
     } catch (e) {
@@ -1021,7 +1127,7 @@ x,y is the crop's top-left corner and w,h its size, all as fractions of the imag
       const res = await exportBlob(active, params, crops[active.id], fmt, quality / 100, cap);
       const url = URL.createObjectURL(res.blob);
       setExportOut({
-        url, name: res.name, dims: res.dims,
+        url, blob: res.blob, name: res.name, dims: res.dims,
         kb: res.blob.size > 1048576 ? (res.blob.size / 1048576).toFixed(1) + " MB" : Math.round(res.blob.size / 1024) + " KB",
       });
       // NOTE: no programmatic download — in this sandboxed frame a scripted
@@ -1080,12 +1186,14 @@ x,y is the crop's top-left corner and w,h its size, all as fractions of the imag
     }
 
     // Ask for the output folder FIRST (needs the user-gesture; Chrome/Edge
-    // desktop write straight into it, everywhere else we fall back to a zip)
+    // desktop write straight into it, everywhere else we fall back to a zip).
+    // Artifacts are sandboxed away from the picker, so they always zip.
     let dirHandle = null;
     try {
-      if (window.showDirectoryPicker) dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
+      if (STANDALONE && window.showDirectoryPicker) dirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
     } catch { dirHandle = null; }
-    setBatchDest(dirHandle ? `output folder — ${dirHandle.name}` : "zip archive (folder saving unavailable here)");
+    setBatchDest(dirHandle ? `output folder — ${dirHandle.name}`
+      : STANDALONE ? "zip archive (folder saving unavailable here)" : "zip archive");
 
     // Assemble the worklist: a chosen folder's images, or the current roll
     let entries = [];
@@ -1181,6 +1289,7 @@ x,y is the crop's top-left corner and w,h its size, all as fractions of the imag
       const blob = makeZip(zipFiles);
       setZipOut({
         url: URL.createObjectURL(blob),
+        blob,
         size: (blob.size / 1048576).toFixed(1) + " MB",
         count: zipFiles.length,
       });
@@ -1198,17 +1307,6 @@ x,y is the crop's top-left corner and w,h its size, all as fractions of the imag
   };
 
   /* ---------- UI ---------- */
-
-  const Slider = ({ k, label, min, max, step }) => (
-    <div className="sl">
-      <div className="slrow">
-        <span className="sllabel" onDoubleClick={() => setParam(k, DEFAULTS[k])}>{label}</span>
-        <span className="slval">{k === "exposure" ? Number(params[k]).toFixed(2) : Math.round(params[k])}</span>
-      </div>
-      <input type="range" min={min} max={max} step={step} value={params[k]}
-        onChange={(e) => setParam(k, parseFloat(e.target.value))} />
-    </div>
-  );
 
   return (
     <div className="latent">
@@ -1368,10 +1466,8 @@ x,y is the crop's top-left corner and w,h its size, all as fractions of the imag
                       {batchSummary.toFolder
                         ? <p className="mut small">Finished JPEGs were written into your chosen folder as they completed.</p>
                         : zipOut && (
-                          <a className="btn amber dl" href={zipOut.url} download="latent_developed.zip">
-                            ↓ Save latent_developed.zip
-                            <span className="dlmeta">{zipOut.count} photos · {zipOut.size}</span>
-                          </a>
+                          <SaveButton url={zipOut.url} blob={zipOut.blob} name="latent_developed.zip"
+                            meta={`${zipOut.count} photos · ${zipOut.size}`} onError={setErr} />
                         )}
                       <p className="mut small">
                         Filtered frames were <em>not</em> deleted — they're in the roll, marked "cull" above with the
@@ -1449,12 +1545,12 @@ x,y is the crop's top-left corner and w,h its size, all as fractions of the imag
 
           <section>
             <h3>Light</h3>
-            {SLIDERS.light.map(([k, l, mn, mx, st]) => <Slider key={k} k={k} label={l} min={mn} max={mx} step={st} />)}
+            {SLIDERS.light.map(([k, l, mn, mx, st]) => <Slider key={k} k={k} label={l} min={mn} max={mx} step={st} value={params[k]} onChange={setParam} />)}
           </section>
 
           <section>
             <h3>Colour</h3>
-            {SLIDERS.colour.map(([k, l, mn, mx, st]) => <Slider key={k} k={k} label={l} min={mn} max={mx} step={st} />)}
+            {SLIDERS.colour.map(([k, l, mn, mx, st]) => <Slider key={k} k={k} label={l} min={mn} max={mx} step={st} value={params[k]} onChange={setParam} />)}
           </section>
 
           <section>
@@ -1489,7 +1585,7 @@ x,y is the crop's top-left corner and w,h its size, all as fractions of the imag
             <div className="presets">
               {PRESETS.map((pr) => (
                 <button key={pr.name} className="btn preset" disabled={!pv}
-                  onClick={() => setAdjust((a) => ({ ...a, [activeId]: { ...DEFAULTS, ...(a[activeId] || {}), ...pr.p } }))}>
+                  onClick={() => setAdjust((a) => ({ ...a, [activeId]: applyLook(a[activeId], pr.p) }))}>
                   {pr.name}
                 </button>
               ))}
@@ -1498,7 +1594,7 @@ x,y is the crop's top-left corner and w,h its size, all as fractions of the imag
 
           <section>
             <h3>Detail</h3>
-            {SLIDERS.detail.map(([k, l, mn, mx, st]) => <Slider key={k} k={k} label={l} min={mn} max={mx} step={st} />)}
+            {SLIDERS.detail.map(([k, l, mn, mx, st]) => <Slider key={k} k={k} label={l} min={mn} max={mx} step={st} value={params[k]} onChange={setParam} />)}
           </section>
 
           <section>
@@ -1527,10 +1623,8 @@ x,y is the crop's top-left corner and w,h its size, all as fractions of the imag
             </button>
             {exportOut && (
               <>
-                <a className="btn amber wide dl" href={exportOut.url} download={exportOut.name}>
-                  ↓ Save {exportOut.name}
-                  <span className="dlmeta">{exportOut.dims} · {exportOut.kb}</span>
-                </a>
+                <SaveButton wide url={exportOut.url} blob={exportOut.blob} name={exportOut.name}
+                  meta={`${exportOut.dims} · ${exportOut.kb}`} onError={setErr} />
                 <img className="expprev" src={exportOut.url} alt="Developed export — right-click or press and hold to save" />
                 <p className="mut small">If the Save button is blocked here, right-click (desktop) or press-and-hold (mobile) the preview above and choose "Save image as…" — that path always works.</p>
               </>
