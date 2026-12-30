@@ -36,11 +36,20 @@ Things to know:
 Serve `dist/` from any static host (HTTPS needed for install/offline, and for
 choosing an output folder in batch mode on Chrome/Edge).
 
+## Claude artifact build
+
+    npm run build:artifact     # writes ./dist-artifact/index.html
+
+The same app, for publishing as a Claude artifact. It needs no API key: AI calls
+use the artifact's `sample` capability (with images) and saving uses
+`downloads`, so the artifact must declare both. Batch runs always produce a zip
+there, because artifacts can't open a folder picker.
+
 ## Source layout
 
-- `src/App.jsx` — the whole app. `__STANDALONE__` is defined at build time;
-  without it (e.g. pasted into a Claude artifact) the key/settings UI is
-  inert and the platform handles the API call.
-- `src/main.jsx` — mounts the app and registers the service worker.
+- `src/App.jsx` — the whole app. `__STANDALONE__` is defined only in the
+  self-hosted build; without it the key/settings UI is hidden and AI and saving
+  go through claude.ai.
+- `src/main.jsx` — mounts the app and, when self-hosted, registers the service worker.
 - `public/` — manifest, service worker, icons.
-- `build.mjs` — esbuild bundle, inlined into a single `index.html`.
+- `build.mjs` — esbuild bundle, inlined into a single `index.html`, for either target.
