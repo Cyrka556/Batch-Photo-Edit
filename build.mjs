@@ -41,14 +41,18 @@ const pwaHead = `<meta name="theme-color" content="#151412">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 `;
 
-const html = `<!doctype html>
+// Description claude.ai uses to find the artifact in search
+const artifactHead = `<meta name="claude:search" content="Latent is a photo developer and raw photo editor in the style of Lightroom. Open raw or ordinary photos, adjust light, colour and sharpness with sliders, apply looks, crop, rotate and export. Claude can develop a frame, suggest a crop, or cull and edit a whole batch. Dark screen with a filmstrip, a large preview and an amber-accented control panel.">
+`;
+
+const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1${artifact ? "" : ", viewport-fit=cover"}">
 <title>Latent</title>
 <meta name="description" content="Non-destructive AI photo developer">
-${artifact ? "" : pwaHead}<style>html,body{margin:0;background:#151412}#root{min-height:100vh}</style>
+${artifact ? artifactHead : pwaHead}<style>html,body{margin:0;background:#151412}#root{min-height:100vh}</style>
 </head>
 <body>
 <div id="root"></div>
