@@ -26,7 +26,22 @@ Things to know:
   browser storage is exposed to malicious extensions or page-script injection,
   so cap the blast radius.
 - Clearing site data removes the key (just re-enter it).
-- The default model is set in Settings; change it there if Anthropic retires it.
+
+## Choosing a model
+
+Pick the AI model in the Develop panel, on the Auto batch page or in Settings.
+It applies straight away and is remembered in that browser.
+
+| Model | Good for | Rough cost per 100 photos |
+|---|---|---|
+| Haiku 5.5 (default) | Whole shoots and big batches | 5¢ |
+| Sonnet 5.6 | Smaller sets, trickier light | $1 |
+| Opus 5.6 | Single frames that matter | $2 |
+
+Costs are estimates from Anthropic's list prices on 30 December 2026, not
+measured. Your Anthropic Console shows the real spend. "Other model ID…" takes
+any model your key can use, for example when one of these is retired. The list
+is `MODELS` in `src/App.jsx`.
 
 ## Local development / manual build
 

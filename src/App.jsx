@@ -56,12 +56,64 @@ function applyLook(current, p) {
 const STANDALONE = typeof __STANDALONE__ !== "undefined";
 const KEY_STORE = "latent.apiKey";
 const MODEL_STORE = "latent.model";
-const DEFAULT_MODEL = "claude-sonnet-5-5";
+/* The models offered in the picker, cheapest first. `cost` is a rough guide for
+   one batch call per frame (about 1,300 tokens in, 700 out, thinking included)
+   at the list prices in `price`; both checked 2026-12-30 against
+   https://platform.claude.com/docs/en/about-claude/pricing */
+const MODELS = [
+  {
+    id: "claude-haiku-5-5", name: "Haiku 5.5", tag: "low cost, best for big batches",
+    about: "The fastest and by far the cheapest. Made for high-volume work, so start here for whole shoots.",
+    cost: "about 5¢ per 100 photos", price: "$0.10 in / $0.50 out per million tokens",
+  },
+  {
+    id: "claude-sonnet-5-6", name: "Sonnet 5.6", tag: "balanced",
+    about: "A stronger eye for tricky light and composition, and still quick. Good for smaller sets.",
+    cost: "about $1 per 100 photos", price: "$2 in / $10 out per million tokens",
+  },
+  {
+    id: "claude-opus-5-6", name: "Opus 5.6", tag: "most capable, slower",
+    about: "The most careful judgement of the three, and the slowest. Best kept for single frames that matter.",
+    cost: "about $2 per 100 photos", price: "$4 in / $20 out per million tokens",
+  },
+];
+const DEFAULT_MODEL = MODELS[0].id;
 const readStore = (k) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } };
 const writeStore = (k, v) => {
   try { if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); return true; }
   catch { return false; }
 };
+
+function ModelPicker({ model, onChange, disabled }) {
+  const [custom, setCustom] = useState(false);
+  const known = MODELS.find((m) => m.id === (model || DEFAULT_MODEL));
+  const other = custom || !known;
+  return (
+    <div className="modelpick">
+      <select aria-label="AI model" disabled={disabled} value={other ? "other" : known.id}
+        onChange={(e) => {
+          const v = e.target.value;
+          setCustom(v === "other");
+          if (v !== "other") onChange(v);
+        }}>
+        {MODELS.map((m) => <option key={m.id} value={m.id}>{m.name} — {m.tag}</option>)}
+        <option value="other">Other model ID…</option>
+      </select>
+      {other ? (
+        <>
+          <input className="tinput" type="text" aria-label="Model ID" value={model} placeholder={DEFAULT_MODEL}
+            disabled={disabled} autoCapitalize="off" autoCorrect="off" spellCheck={false}
+            onChange={(e) => onChange(e.target.value.trim())} />
+          <p className="mut small">Any Anthropic model ID your key can use. It must accept images.</p>
+        </>
+      ) : (
+        <p className="mut small">
+          {known.about}<br /><span className="mcost">{known.cost}</span> (estimate) · {known.price}
+        </p>
+      )}
+    </div>
+  );
+}
 
 /* ---------- claude.ai layer (artifact mode) ----------
    Inside a Claude artifact there is no key and no direct download. The page
@@ -561,7 +613,7 @@ function Latent() {
   const [showSettings, setShowSettings] = useState(false);
   const [keyInput, setKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
-  const [modelInput, setModelInput] = useState(DEFAULT_MODEL);
+  const [model, setModel] = useState(DEFAULT_MODEL);         // standalone only
   const [hasKey, setHasKey] = useState(false);
   const [keyMsg, setKeyMsg] = useState("");
   const [stripW, setStripW] = useState(160);                // filmstrip width (px)
@@ -912,11 +964,17 @@ function Latent() {
     headers["x-api-key"] = key;
     headers["anthropic-version"] = "2023-06-01";
     headers["anthropic-dangerous-direct-browser-access"] = "true";
-    const model = readStore(MODEL_STORE) || DEFAULT_MODEL;
+    const id = model || DEFAULT_MODEL;
     return fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers,
-      body: JSON.stringify({ model, max_tokens: 1000, ...body }),
+      // Current models think before answering and that counts towards max_tokens,
+      // so leave plenty of room. Older models typed in by hand reject `effort`.
+      body: JSON.stringify({
+        model: id, max_tokens: 8000,
+        ...(MODELS.some((m) => m.id === id) ? { output_config: { effort: "medium" } } : {}),
+        ...body,
+      }),
     });
   };
 
@@ -933,11 +991,17 @@ function Latent() {
     const data = await response.json();
     if (data.error) {
       const e = new Error(data.error.message || data.error.type || "API error");
-      // bad/revoked key or no access — retrying can't help
-      if (response.status === 401 || response.status === 403 ||
+      // bad/revoked key, no access, unknown model or no credit — retrying can't help
+      if ([400, 401, 403, 404].includes(response.status) ||
           data.error.type === "authentication_error" || data.error.type === "permission_error") e.noRetry = true;
       throw e;
     }
+    if (data.stop_reason === "refusal") {
+      const e = new Error("the model declined this photo — try another model");
+      e.noRetry = true;
+      throw e;
+    }
+    if (data.stop_reason === "max_tokens") throw new Error("the model's reply was cut short");
     return (data.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
   };
 
@@ -983,8 +1047,11 @@ function Latent() {
   useEffect(() => {
     if (!STANDALONE) return;
     setHasKey(!!readStore(KEY_STORE));
-    setModelInput(readStore(MODEL_STORE) || DEFAULT_MODEL);
+    setModel(readStore(MODEL_STORE) || DEFAULT_MODEL);
   }, []);
+
+  // Applies straight away and is remembered in this browser
+  const chooseModel = (id) => { setModel(id); writeStore(MODEL_STORE, id); };
 
   const keyOk = () => {
     if (!STANDALONE || readStore(KEY_STORE)) return true;
@@ -1001,7 +1068,6 @@ function Latent() {
     }
     let ok = true;
     if (k) ok = writeStore(KEY_STORE, k);
-    ok = writeStore(MODEL_STORE, modelInput.trim() === DEFAULT_MODEL ? "" : modelInput.trim()) && ok;
     setHasKey(!!readStore(KEY_STORE));
     setKeyInput("");
     setShowKey(false);
@@ -1365,8 +1431,7 @@ x,y is the crop's top-left corner and w,h its size, all as fractions of the imag
               <button className="btn tiny" onClick={() => setShowKey((v) => !v)}>{showKey ? "hide" : "show"}</button>
             </div>
             <label className="flabel">Model</label>
-            <input className="tinput" type="text" value={modelInput} autoCapitalize="off" autoCorrect="off" spellCheck={false}
-              onChange={(e) => setModelInput(e.target.value)} />
+            <ModelPicker model={model} onChange={chooseModel} disabled={batchRunning} />
             {keyMsg && <p className="keymsg">{keyMsg}</p>}
             <div className="mbtns">
               <button className="btn amber" onClick={saveSettings}>Save</button>
@@ -1410,6 +1475,12 @@ x,y is the crop's top-left corner and w,h its size, all as fractions of the imag
 
               {batchItems.length === 0 ? (
                 <>
+                  {STANDALONE && (
+                    <div className="batchmodel">
+                      <span className="flabel">AI model</span>
+                      <ModelPicker model={model} onChange={chooseModel} disabled={batchRunning} />
+                    </div>
+                  )}
                   <div className="batchset">
                     <label className="q">JPEG quality {batchQ}
                       <input type="range" min={70} max={100} value={batchQ}
@@ -1536,6 +1607,7 @@ x,y is the crop's top-left corner and w,h its size, all as fractions of the imag
         <aside className="panel">
           <section>
             <h3>AI develop</h3>
+            {STANDALONE && <ModelPicker model={model} onChange={chooseModel} disabled={!!busy} />}
             <button className="btn amber wide" disabled={!pv || !!busy} onClick={aiDevelop}>
               Develop this frame
             </button>
@@ -1661,6 +1733,12 @@ header{display:flex;align-items:center;justify-content:space-between;padding:10p
 .keyrow{display:flex;gap:8px;align-items:center}
 .tinput{flex:1;width:100%;background:var(--bg);color:var(--ink);border:1px solid #3a362f;border-radius:4px;padding:8px 10px;font-family:'IBM Plex Mono',monospace;font-size:13px;min-width:0}
 .tinput:focus{outline:2px solid var(--amber-dk);outline-offset:1px}
+.modelpick select{width:100%;background:var(--line);color:var(--ink);border:1px solid #3a362f;border-radius:4px;padding:7px 8px;font-size:13px;min-width:0}
+.modelpick select:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+.modelpick .tinput{margin-top:8px}
+.modelpick p{margin:7px 0 12px}
+.mcost{color:var(--amber)}
+.batchmodel{max-width:440px;margin-bottom:14px}
 .keymsg{font-size:12.5px;color:var(--amber);margin:12px 0 0;line-height:1.45}
 .mbtns{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
 .errbar{background:#3a1f1a;color:#f0b8a8;padding:8px 18px;font-size:13px;border-bottom:1px solid #55291f}
@@ -1769,7 +1847,7 @@ input[type=range]:focus-visible::-webkit-slider-thumb{background:var(--amber)}
 .expprev{width:100%;display:block;border:1px solid var(--line);border-radius:4px;margin-top:8px}
 
 @media (max-width:900px){
- .tinput{font-size:16px}
+ .tinput,.modelpick select{font-size:16px}
  .latent{height:auto;min-height:100vh;overflow:visible}
  .body{grid-template-columns:1fr !important;grid-template-rows:auto auto auto;overflow:visible}
  .rsz{display:none}
